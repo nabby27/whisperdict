@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tauri::image::Image;
 use tauri::menu::{MenuBuilder, MenuItem};
-use tauri::tray::{TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
 const ICON_SIZE: u32 = 16;
@@ -47,13 +47,18 @@ impl TrayController {
             Ok(menu) => menu,
             Err(_) => return,
         };
-        let icon = render_icon(TrayMode::Idle, 0);
+        let icon = app
+            .default_window_icon()
+            .cloned()
+            .unwrap_or_else(|| render_icon(TrayMode::Idle, 0));
         let tray = TrayIconBuilder::new()
             .icon(icon)
+            .tooltip("Whisperdict")
             .menu(&menu)
             .on_menu_event(|app, event| match event.id().as_ref() {
                 "show" => {
                     if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
                         let _ = window.show();
                         let _ = window.set_focus();
                     }
@@ -61,11 +66,30 @@ impl TrayController {
                 "quit" => app.exit(0),
                 _ => {}
             })
-            .on_tray_icon_event(|_tray, _event: TrayIconEvent| {})
-            .build(app)
-            .ok();
+            .on_tray_icon_event(|tray, event| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    let app = tray.app_handle();
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+            })
+            .build(app);
         if let Ok(mut guard) = self.tray.lock() {
-            *guard = tray;
+            *guard = match tray {
+                Ok(tray) => Some(tray),
+                Err(error) => {
+                    eprintln!("failed to create tray icon: {error}");
+                    None
+                }
+            };
         }
     }
 
@@ -117,17 +141,11 @@ impl TrayController {
 }
 
 fn render_icon(mode: TrayMode, frame: u8) -> Image<'static> {
-    if matches!(mode, TrayMode::Idle | TrayMode::Error) {
-        if let Ok(icon) = Image::from_bytes(include_bytes!("../icons-app/32x32.png")) {
-            return icon;
-        }
-    }
-
     let mut data = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
     clear(&mut data);
 
     match mode {
-        TrayMode::Idle => draw_fallback_mark(&mut data, ICON_SIZE, (250, 250, 250, 255)),
+        TrayMode::Idle => draw_fallback_mark(&mut data, ICON_SIZE, (31, 102, 212, 255)),
         TrayMode::Error => draw_fallback_mark(&mut data, ICON_SIZE, (243, 18, 96, 255)),
         TrayMode::Recording => draw_recording(&mut data, ICON_SIZE, frame),
         TrayMode::Processing => draw_processing(&mut data, ICON_SIZE, frame),

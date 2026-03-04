@@ -1,6 +1,17 @@
 use anyhow::{Context, Result};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext};
 
+fn resolve_thread_count(fallback: i32) -> i32 {
+    if let Ok(value) = std::env::var("WHISPERDICT_TRANSCRIBE_THREADS") {
+        if let Ok(parsed) = value.trim().parse::<i32>() {
+            if parsed > 0 {
+                return parsed;
+            }
+        }
+    }
+    fallback.max(1)
+}
+
 pub fn transcribe_with_context(
     ctx: &WhisperContext,
     audio: &[f32],
@@ -27,11 +38,14 @@ pub fn transcribe_with_context(
     }
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    let threads = std::thread::available_parallelism()
+    let default_threads = std::thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(4);
-    params.set_n_threads(threads.max(2));
+    params.set_n_threads(resolve_thread_count(default_threads.max(2)));
     params.set_speed_up(false);
+    params.set_no_context(true);
+    params.set_no_timestamps(true);
+    params.set_token_timestamps(false);
     let lang = if detect_language {
         detect_language_by_scoring(ctx, &cleaned)
             .or(language)
@@ -42,6 +56,8 @@ pub fn transcribe_with_context(
     params.set_language(lang);
     params.set_detect_language(false);
     params.set_translate(false);
+    params.set_single_segment(true);
+    params.set_max_tokens(96);
     params.set_print_progress(false);
     params.set_print_special(false);
     params.set_print_realtime(false);
@@ -84,11 +100,14 @@ fn detect_language_by_scoring(ctx: &WhisperContext, audio: &[f32]) -> Option<&'s
 fn score_language(ctx: &WhisperContext, audio: &[f32], lang: &str) -> Result<f32> {
     let mut state = ctx.create_state().context("create whisper state")?;
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    let threads = std::thread::available_parallelism()
+    let default_threads = std::thread::available_parallelism()
         .map(|n| n.get() as i32)
         .unwrap_or(2);
-    params.set_n_threads(threads.max(1));
+    params.set_n_threads(resolve_thread_count(default_threads.max(1)));
     params.set_speed_up(false);
+    params.set_no_context(true);
+    params.set_no_timestamps(true);
+    params.set_token_timestamps(false);
     params.set_language(Some(lang));
     params.set_detect_language(false);
     params.set_translate(false);

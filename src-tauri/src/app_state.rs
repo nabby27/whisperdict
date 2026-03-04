@@ -1,29 +1,33 @@
 use crate::audio::resample_to_16k;
 use crate::command_errors::CommandError;
 use crate::config::{load_config, save_config, AppConfig};
-use crate::hotkeys::Hotkey;
+use crate::global_shortcuts::{ShortcutManager, DEFAULT_SHORTCUT};
 use crate::licensing;
 use crate::models;
 use crate::paste::paste_text;
 use crate::recording::RecorderWorker;
 use crate::tray::{TrayController, TrayMode};
-use crate::wayland_hotkeys::WaylandHotkeys;
 use anyhow::{Context, Result};
+use fs2::FileExt;
 use serde::Serialize;
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{env, fs, path::PathBuf, time::SystemTime};
 use tauri::{AppHandle, Emitter};
 use tokio::task;
 
-#[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Mutex<AppConfig>>,
     pub tray: TrayController,
-    pub hotkey: Arc<Mutex<Hotkey>>,
+    pub shortcuts: ShortcutManager,
     pub recorder: RecorderWorker,
-    pub wayland_hotkeys: Option<WaylandHotkeys>,
+    processing: AtomicBool,
+    next_shortcut_allowed_at: Mutex<Instant>,
+    _instance_lock: File,
     license_public_keys: Vec<String>,
     license_issuer: String,
     transcribe: Arc<Mutex<Option<TranscribeServer>>>,
@@ -74,19 +78,24 @@ impl AppState {
                 config.active_model = "base".to_string();
             }
         }
-        let hotkey = Hotkey::parse(&config.shortcut).unwrap_or(Hotkey {
-            ctrl: true,
-            alt: true,
-            shift: false,
-            key: rdev::Key::Space,
-        });
-        let wayland_hotkeys = WaylandHotkeys::start(app.clone(), config.shortcut.clone());
+
+        let shortcuts = ShortcutManager::default();
+        if shortcuts.register(app, &config.shortcut).is_err() {
+            config.shortcut = DEFAULT_SHORTCUT.to_string();
+            shortcuts.register(app, &config.shortcut)?;
+            let _ = save_config(&config);
+        }
+
+        let instance_lock = acquire_instance_lock()?;
+
         let state = Self {
             config: Arc::new(Mutex::new(config)),
             tray: TrayController::new(),
-            hotkey: Arc::new(Mutex::new(hotkey)),
+            shortcuts,
             recorder: RecorderWorker::new(),
-            wayland_hotkeys,
+            processing: AtomicBool::new(false),
+            next_shortcut_allowed_at: Mutex::new(Instant::now()),
+            _instance_lock: instance_lock,
             license_public_keys: licensing::trusted_public_keys(),
             license_issuer: licensing::license_issuer(),
             transcribe: Arc::new(Mutex::new(None)),
@@ -271,23 +280,37 @@ impl AppState {
         Ok(())
     }
 
-    pub fn set_shortcut(&self, shortcut: &str) -> Result<()> {
+    pub fn set_shortcut(&self, app: &AppHandle, shortcut: &str) -> Result<()> {
+        self.shortcuts.register(app, shortcut)?;
         let mut config = self.config.lock().unwrap();
         config.shortcut = shortcut.to_string();
         save_config(&config)?;
-        if let Some(parsed) = Hotkey::parse(shortcut) {
-            let mut hk = self.hotkey.lock().unwrap();
-            *hk = parsed;
-        }
-        if let Some(wayland) = &self.wayland_hotkeys {
-            wayland.update(shortcut.to_string());
-        }
         Ok(())
     }
 
     pub fn status(&self) -> StatusResponse {
         let recording = self.recorder.is_recording();
         StatusResponse { recording }
+    }
+
+    pub fn claim_shortcut_trigger(&self) -> bool {
+        let mut next = self.next_shortcut_allowed_at.lock().unwrap();
+        let now = Instant::now();
+        if now < *next {
+            return false;
+        }
+        *next = now + Duration::from_millis(1200);
+        true
+    }
+
+    pub async fn toggle_recording(&self, app: &AppHandle) -> Result<()> {
+        if self.status().recording {
+            self.stop_recording(app).await?;
+            Ok(())
+        } else {
+            self.start_recording(app)?;
+            Ok(())
+        }
     }
 
     fn validate_recording_entitlement(&self, app: &AppHandle) -> Result<()> {
@@ -318,6 +341,9 @@ impl AppState {
     }
 
     pub fn start_recording(&self, app: &AppHandle) -> Result<()> {
+        if self.processing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if self.recorder.is_recording() {
             return Ok(());
         }
@@ -332,6 +358,13 @@ impl AppState {
     }
 
     pub async fn stop_recording(&self, app: &AppHandle) -> Result<String> {
+        if self.processing.swap(true, Ordering::SeqCst) {
+            return Ok(String::new());
+        }
+        let _guard = ProcessingGuard {
+            processing: &self.processing,
+        };
+
         if !self.recorder.is_recording() {
             return Ok(String::new());
         }
@@ -345,13 +378,22 @@ impl AppState {
             self.tray.set_mode(TrayMode::Idle);
             return Ok(String::new());
         }
+        let trimmed_samples = trim_silence(&audio.samples);
+        if !has_voice_activity(&trimmed_samples) {
+            self.tray.set_mode(TrayMode::Idle);
+            let _ = app.emit(
+                "status:changed",
+                serde_json::json!({ "status": "idle", "message": null }),
+            );
+            return Ok(String::new());
+        }
         let config = self.config.lock().unwrap().clone();
         let model_id = config.active_model.clone();
         let model_path = models::model_path(&model_id)?;
         if !models::model_is_valid(&model_id)? {
             self.download_model(app, &model_id).await?;
         }
-        let wav_path = write_temp_wav(&audio.samples)?;
+        let wav_path = write_temp_wav(&trimmed_samples)?;
         let model_path_str = model_path.to_string_lossy().to_string();
         let wav_path_str = wav_path.to_string_lossy().to_string();
         let server = self.transcribe.clone();
@@ -382,7 +424,7 @@ impl AppState {
         };
         let _ = fs::remove_file(&wav_path);
         if !text.is_empty() {
-            let _ = paste_text(&text);
+            let _ = paste_text(app, &text);
             let _ = self.increment_total_transcriptions();
             let _ = self.decrement_transcriptions();
         }
@@ -400,6 +442,33 @@ impl AppState {
             serde_json::json!({ "status": "idle", "message": null }),
         );
         Ok(text)
+    }
+}
+
+fn acquire_instance_lock() -> Result<File> {
+    let config_path = crate::config::config_path()?;
+    let lock_path = config_path
+        .parent()
+        .context("missing config directory")?
+        .join("instance.lock");
+    let file = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .context("open instance lock")?;
+    file.try_lock_exclusive()
+        .context("another Whisperdict instance is already running")?;
+    Ok(file)
+}
+
+struct ProcessingGuard<'a> {
+    processing: &'a AtomicBool,
+}
+
+impl Drop for ProcessingGuard<'_> {
+    fn drop(&mut self) {
+        self.processing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -425,6 +494,56 @@ fn write_temp_wav(samples: &[f32]) -> Result<PathBuf> {
     }
     writer.finalize().context("finalize wav")?;
     Ok(path)
+}
+
+fn trim_silence(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+
+    let threshold = 0.01f32;
+    let mut start = 0usize;
+    while start < samples.len() && samples[start].abs() < threshold {
+        start += 1;
+    }
+
+    if start >= samples.len() {
+        return Vec::new();
+    }
+
+    let mut end = samples.len() - 1;
+    while end > start && samples[end].abs() < threshold {
+        end -= 1;
+    }
+
+    samples[start..=end].to_vec()
+}
+
+fn has_voice_activity(samples: &[f32]) -> bool {
+    if samples.len() < 1600 {
+        return false;
+    }
+
+    let frame = 160usize;
+    let mut voiced_frames = 0usize;
+    for chunk in samples.chunks(frame) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut sum = 0.0f32;
+        for sample in chunk {
+            sum += sample * sample;
+        }
+        let rms = (sum / chunk.len() as f32).sqrt();
+        if rms > 0.015 {
+            voiced_frames += 1;
+        }
+        if voiced_frames >= 8 {
+            return true;
+        }
+    }
+
+    false
 }
 
 struct TranscribeServer {

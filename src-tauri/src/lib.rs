@@ -4,18 +4,18 @@ mod child_transcribe;
 mod command_errors;
 mod config;
 mod global_config;
-mod hotkeys;
+mod global_shortcuts;
 mod licensing;
 mod models;
 mod paste;
 mod recording;
 mod transcription;
 mod tray;
-mod wayland_hotkeys;
 
 use app_state::{AppState, StatusResponse};
 use serde::{Deserialize, Serialize};
 use tauri::{image::Image, AppHandle, Manager, State};
+use tauri_plugin_global_shortcut::ShortcutState;
 use tauri_plugin_updater::UpdaterExt;
 
 const UPDATER_ENDPOINT: Option<&str> = option_env!("WHISPERDICT_UPDATER_ENDPOINT");
@@ -62,9 +62,9 @@ fn get_config(state: State<'_, AppState>) -> Result<ConfigState, String> {
 }
 
 #[tauri::command]
-fn set_shortcut(state: State<'_, AppState>, shortcut: String) -> Result<(), String> {
+fn set_shortcut(state: State<'_, AppState>, app: AppHandle, shortcut: String) -> Result<(), String> {
     state
-        .set_shortcut(&shortcut)
+        .set_shortcut(&app, &shortcut)
         .map_err(command_errors::map_error)
 }
 
@@ -258,18 +258,10 @@ fn set_active_model(state: State<'_, AppState>, app: AppHandle, id: String) -> R
 
 #[tauri::command]
 async fn toggle_recording(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
-    let recording = state.status().recording;
-    if recording {
-        state
-            .stop_recording(&app)
-            .await
-            .map_err(command_errors::map_error)?;
-        Ok(())
-    } else {
-        state
-            .start_recording(&app)
-            .map_err(command_errors::map_error)
-    }
+    state
+        .toggle_recording(&app)
+        .await
+        .map_err(command_errors::map_error)
 }
 
 #[tauri::command]
@@ -280,8 +272,36 @@ fn get_status(state: State<'_, AppState>) -> Result<StatusResponse, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(move |app, _, event| {
+                    if event.state() != ShortcutState::Released {
+                        return;
+                    }
+
+                    let state = app.state::<AppState>();
+                    if !state.claim_shortcut_trigger() {
+                        return;
+                    }
+
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let state = app_handle.state::<AppState>();
+                        let _ = state.toggle_recording(&app_handle).await;
+                    });
+                })
+                .build(),
+        );
 
     builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
@@ -295,9 +315,6 @@ pub fn run() {
         .setup(|app| {
             let state = AppState::new(app.handle()).map_err(command_errors::map_error)?;
             state.tray.init(app.handle());
-            let hotkey = state.hotkey.clone();
-            let handle = app.handle().clone();
-            let _ = hotkeys::start_listener(handle, hotkey);
             app.manage(state);
             if let Some(window) = app.get_webview_window("main") {
                 if let Ok(icon) = Image::from_bytes(include_bytes!("../icons-app/32x32.png")) {
